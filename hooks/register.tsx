@@ -1,9 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { FlowHist, FlowNode } from '../types'
+import type { FlowHist, FlowNode, FlowTask } from '../types'
 import { IDLE_MS, MAIN_ID, STATUS, ZOOMS, addFile, addMcp, addSkill, addTool, aliveSet, colorOf, drawFlow, filterNodes, filterOptions, fmt, friendlyMcp, termRows, termShort, mcpOf, mkMain, mkNode, shortModel } from './flow'
 import { clip, historyJson, parseHistory, snap, trimHist } from './history'
+import { KIND_ICON, KIND_LABEL, endTask, hintFrom, parseNotice, reconcile } from './tasks'
+import type { Hint } from './tasks'
 
 const PANE = 'agent-flow'
 // Cambia la etiqueta si cambian los campos de un nodo: descarta lo guardado.
@@ -20,6 +22,10 @@ const selected = atom({ plugin: 'agent-flow', key: 'selected' } as const, '')
 const showHistory = atom({ plugin: 'agent-flow', key: 'showHistory' } as const, false)
 const historyOn = atom({ plugin: 'agent-flow', key: 'historyOn' } as const, true)
 const history = atom({ plugin: 'agent-flow', key: 'history' } as const, {} as Record<string, FlowHist>, { shape: 'history-1' })
+
+const tasks = atom({ plugin: 'agent-flow', key: 'tasks' } as const, {} as Record<string, FlowTask>, { shape: 'tasks-1' })
+// llamadas que crean tareas y aún no aparecen en la foto del motor (se pierden al recargar el mod: solo cuesta "se detiene en")
+const hints: Hint[] = []
 
 type Patch = Partial<Pick<FlowNode, 'status' | 'tool' | 'desc' | 'prompt' | 'ask' | 'model' | 'effort' | 'result'>> & {
   toolName?: string
@@ -155,6 +161,15 @@ async function notifyEnd($: any, n: FlowNode | undefined, kind: 'done' | 'failed
   } catch {}
 }
 
+// Una tarea en segundo plano terminó: mismo aviso y sonido que los subagentes.
+async function notifyTask($: any, t: FlowTask) {
+  const kind = t.status === 'failed' ? 'failed' : 'done'
+  try {
+    if (await read($, alerts)) $.ui.toast(`${kind === 'failed' ? '✗' : '✓'} ${KIND_LABEL[t.kind]} ${t.status === 'failed' ? 'falló' : t.status === 'stopped' ? 'detenida' : 'terminó'}: ${cut(t.desc, 80)}`, { timeoutMs: kind === 'failed' ? 9000 : 5000 })
+    if (await read($, sound)) await Promise.resolve($.audio.play({ base64: clip(kind), mime: 'audio/wav' }, { gain: 0.6 })).catch(() => {})
+  } catch {}
+}
+
 // ---------- historial ----------
 // Cada agente que se toca se anota (resumen, sin el encargo entero) en un atom y, si está activado,
 // en un archivo por sesión en la carpeta del usuario, no en la del proyecto (no acaba en un commit).
@@ -213,7 +228,8 @@ export const register: Register = on => {
       }
       await flushHistory($).catch(() => {})
       const waiting = Object.values(mine).some(n => n.status === 'waiting')
-      if (Object.keys(mine).length && (waiting || ++tick % 3 === 0) && !(await read($, frozen))) $.ui.invalidate('ui.render')
+      const running = Object.values(await read($, tasks)).some(t => t.status === 'running')
+      if ((Object.keys(mine).length || running) && (waiting || ++tick % 3 === 0) && !(await read($, frozen))) $.ui.invalidate('ui.render')
     })
     return next(e)
   })
@@ -239,6 +255,8 @@ export const register: Register = on => {
   })
 
   on('tool.call', async ($, e, next) => {
+    const h = hintFrom(e, await $.clock.now())
+    if (h) hints.push(h), hints.splice(0, Math.max(0, hints.length - 20))
     await touch($, e.agentId, {
       status: 'active',
       tool: label(e),
@@ -276,6 +294,41 @@ export const register: Register = on => {
     const prev = e.agentId ? (await read($, nodes))[e.agentId]?.status : undefined
     await touch($, e.agentId, e.agentId ? { status: 'done', result: cut(oneLine(e.answer), 140) } : { status: 'idle' })
     if (e.agentId && prev !== 'done' && prev !== 'failed') await notifyEnd($, (await read($, nodes))[e.agentId], 'done')
+    return next(e)
+  })
+
+  // Foto de lo que sigue en marcha al terminar cada turno: altas, y bajas por desaparición.
+  on('classic.Stop', async ($, e, next) => {
+    try {
+      if (e.background_tasks || e.session_crons) {
+        const now = await $.clock.now()
+        let ended: FlowTask[] = []
+        await update($, tasks, m => {
+          const r = reconcile(m, (e.background_tasks ?? []) as any, (e.session_crons ?? []) as any, hints, now)
+          ended = r.ended
+          return r.tasks
+        })
+        for (const t of ended) await notifyTask($, t)
+      }
+    } catch {}
+    return next(e)
+  })
+
+  // El aviso de fin de una tarea llega como un mensaje con origen task-notification.
+  on('prompt.submit', async ($, e, next) => {
+    try {
+      const n = e.origin.kind === 'task-notification' ? parseNotice(e.text) : null
+      if (n) {
+        const now = await $.clock.now()
+        let ended: FlowTask | undefined
+        await update($, tasks, m => {
+          const r = endTask(m, n.id, n.status, now)
+          ended = r.ended
+          return r.tasks
+        })
+        if (ended) await notifyTask($, ended)
+      }
+    } catch {}
     return next(e)
   })
 
@@ -384,6 +437,39 @@ export const register: Register = on => {
       </Box>
     )
 
+    // Tareas en segundo plano: en marcha arriba, terminadas debajo (solo las últimas 8).
+    const taskRows = Object.values(await read($, tasks))
+    const running = taskRows.filter(t => t.status === 'running').sort((a, b) => a.started - b.started)
+    const finished = taskRows.filter(t => t.status !== 'running').sort((a, b) => b.ended - a.ended)
+    const failedN = finished.filter(t => t.status === 'failed').length
+    const TCOLOR = { running: '#51cf66', done: '#8fd3b6', failed: '#ff6b6b', stopped: '#ffb020' }
+    const taskLine = (t: FlowTask) => {
+      const run = t.status === 'running'
+      const bits = [
+        t.schedule ? (t.recurring ? 'cada ' : 'una vez · ') + t.schedule : '',
+        run ? fmt(real - t.started) : (t.status === 'failed' ? 'falló' : t.status === 'stopped' ? 'detenida' : 'terminó') + ' tras ' + fmt(t.ended - t.started),
+        run && t.until && t.until > real ? 'se detiene en ' + fmt(t.until - real) : '',
+      ].filter(Boolean)
+      return (
+        <Text key={t.id}>
+          <Text color={TCOLOR[t.status]}>{KIND_ICON[t.kind]} </Text>
+          <Text dimColor={!run}>{cut(t.desc, 90)}</Text>
+          <Text dimColor> · {bits.join(' · ')}</Text>
+        </Text>
+      )
+    }
+    const tasksView = taskRows.length ? (
+      <Box flexDirection="column" marginTop={1}>
+        <Text bold>TAREAS EN SEGUNDO PLANO</Text>
+        <Text>
+          <Text color="#51cf66">En ejecución {running.length}</Text>
+          <Text dimColor> · Finalizado {finished.length}{failedN ? ` · ${failedN} fallidos` : ''}</Text>
+        </Text>
+        {running.map(taskLine)}
+        {finished.slice(0, 8).map(taskLine)}
+      </Box>
+    ) : null
+
     // Historial: todos los agentes de la sesión, también los que ya salieron del gráfico por inactividad.
     const histRows = Object.values(histMap).filter(r => r.id !== MAIN_ID).sort((a, b) => b.last - a.last)
     const historyView = (
@@ -450,6 +536,7 @@ export const register: Register = on => {
                   </Box>
                 )
               })}
+              {tasksView}
             </Box>
           )}
         </Box>
@@ -468,6 +555,7 @@ export const register: Register = on => {
         ) : (
           <Box flexDirection="column" alignItems="flex-start">
             <Svg source={source} alt={alt} width={Math.round(W * (ZOOMS[z] ?? 1))} height={Math.round(H * (ZOOMS[z] ?? 1))} />
+            {tasksView}
             {picker}
             {showBriefs && (
               <Box flexDirection="column" marginTop={1}>

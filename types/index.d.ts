@@ -67,6 +67,22 @@ export type FlowHist = {
   files: Array<{ path: string; r: number; w: number }>
 }
 
+// Tarea en segundo plano (comando, monitor, tarea programada, workflow). started/until/ended: ms del reloj del motor.
+export type FlowTask = {
+  id: string
+  kind: 'shell' | 'monitor' | 'cron' | 'workflow' | 'other'
+  desc: string
+  status: 'running' | 'done' | 'failed' | 'stopped'
+  started: number
+  // cuándo se detiene por sí sola, si la llamada lo dijo
+  until?: number
+  // 0 mientras sigue en marcha
+  ended: number
+  // solo las programadas: expresión cron y si se repite
+  schedule?: string
+  recurring?: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'agent-flow': {
@@ -89,6 +105,7 @@ declare module 'claude-code' {
       // si se guarda el historial en un archivo
       historyOn: boolean
       history: Shaped<Record<string, FlowHist>>
+      tasks: Shaped<Record<string, FlowTask>>
     }
   }
 }
